@@ -5,6 +5,8 @@ on:
     inputs:
       limit: { description: "About how many alerts (0 = all 27)", default: "0" }
       no_review: { description: "Skip the reviewer agent, to measure what it adds", type: boolean, default: false }
+      workers: { description: "Cases at once", default: "2" }
+      no_prompt_cache: { description: "Turn the prompt cache off, to measure what it saves", type: boolean, default: false }
 
 permissions: { contents: read, id-token: write }
 
@@ -23,10 +25,10 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
       - name: Evaluate
         shell: bash
-        env: { LIMIT: "${{ inputs.limit }}", EXTRA: "${{ inputs.no_review && '--no-review' || '' }}" }
+        env: { PROMPT_CACHE: "${{ inputs.no_prompt_cache && '0' || '1' }}", WORKERS: "${{ inputs.workers }}", LIMIT: "${{ inputs.limit }}", EXTRA: "${{ inputs.no_review && '--no-review' || '' }}" }
         run: |
           set -o pipefail
-          python evals/run_eval.py --llm bedrock --limit "$LIMIT" $EXTRA | tee out.txt
+          python evals/run_eval.py --llm bedrock --limit "$LIMIT" --workers "$WORKERS" $EXTRA | tee out.txt
       - if: always()
         run: (echo '```'; cat out.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"
       - if: always()

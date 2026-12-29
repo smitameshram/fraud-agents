@@ -40,11 +40,12 @@ jobs:
         env:
           ANALYST_KEY: ${{ secrets.ANALYST_KEY }}
           APPROVER_KEY: ${{ secrets.APPROVER_KEY }}
-          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'bedrock' }}  # set the variable to "scripted" to deploy without Bedrock
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'bedrock' }}  # or gemini, or scripted
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || 'none' }}
         run: >
           sam deploy --stack-name fraud-agents --region "$AWS_REGION" --capabilities CAPABILITY_IAM
           --resolve-s3 --resolve-image-repos --no-confirm-changeset --no-fail-on-empty-changeset
-          --parameter-overrides "AnalystKey=$ANALYST_KEY" "ApproverKey=$APPROVER_KEY" "LlmProvider=$LLM_PROVIDER"
+          --parameter-overrides "AnalystKey=$ANALYST_KEY" "ApproverKey=$APPROVER_KEY" "LlmProvider=$LLM_PROVIDER" "GeminiApiKey=$GEMINI_API_KEY"
       - name: Smoke test (one case, end to end)
         env: { API_KEY: "${{ secrets.ANALYST_KEY }}" }
         run: |
