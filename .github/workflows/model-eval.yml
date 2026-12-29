@@ -1,0 +1,34 @@
+name: model-eval
+# Run by hand from the Actions tab, because it calls the real model and costs a little.
+on:
+  workflow_dispatch:
+    inputs:
+      limit: { description: "About how many alerts (0 = all 27)", default: "0" }
+      no_review: { description: "Skip the reviewer agent, to measure what it adds", type: boolean, default: false }
+
+permissions: { contents: read, id-token: write }
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    env: { AWS_REGION: ap-south-1 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -e .
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Evaluate
+        shell: bash
+        env: { LIMIT: "${{ inputs.limit }}", EXTRA: "${{ inputs.no_review && '--no-review' || '' }}" }
+        run: |
+          set -o pipefail
+          python evals/run_eval.py --llm bedrock --limit "$LIMIT" $EXTRA | tee out.txt
+      - if: always()
+        run: (echo '```'; cat out.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: eval-results, path: eval_results.json }

@@ -1,0 +1,9 @@
+.git
+.github
+.venv
+.aws-sam
+tests
+evals
+infra
+**/__pycache__
+*.egg-info

@@ -1,0 +1,54 @@
+name: ci-cd
+on:
+  pull_request:
+  push: { branches: [main] }
+
+permissions: { contents: read }
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13", cache: pip }
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: cfn-lint template.yaml infra/bootstrap.yaml
+      - run: pytest -q
+      - name: Evaluation gate (scripted model, free)
+        run: python evals/run_eval.py
+
+  deploy:
+    needs: test
+    # Skipped until you add the AWS_ROLE_ARN variable, so the first push is green before AWS is set up.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }  # id-token lets this job ask GitHub for an OIDC token
+    concurrency: { group: deploy, cancel-in-progress: false }
+    env: { AWS_REGION: ap-south-1 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/setup-sam@v3
+        with: { use-installer: true }
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: sam build
+      - name: Deploy
+        env:
+          ANALYST_KEY: ${{ secrets.ANALYST_KEY }}
+          APPROVER_KEY: ${{ secrets.APPROVER_KEY }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'bedrock' }}  # set the variable to "scripted" to deploy without Bedrock
+        run: >
+          sam deploy --stack-name fraud-agents --region "$AWS_REGION" --capabilities CAPABILITY_IAM
+          --resolve-s3 --resolve-image-repos --no-confirm-changeset --no-fail-on-empty-changeset
+          --parameter-overrides "AnalystKey=$ANALYST_KEY" "ApproverKey=$APPROVER_KEY" "LlmProvider=$LLM_PROVIDER"
+      - name: Smoke test (one case, end to end)
+        env: { API_KEY: "${{ secrets.ANALYST_KEY }}" }
+        run: |
+          export API_URL=$(aws cloudformation describe-stacks --stack-name fraud-agents \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          echo "API: $API_URL/docs" >> "$GITHUB_STEP_SUMMARY"
+          python3 evals/smoke.py

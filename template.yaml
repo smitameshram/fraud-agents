@@ -1,0 +1,153 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Fraud investigation agents. Everything here is pay-per-use, so an idle stack costs almost nothing.
+
+Parameters:
+  AnalystKey: { Type: String, NoEcho: true, MinLength: 20, AllowedPattern: "[A-Za-z0-9_-]+" }
+  ApproverKey: { Type: String, NoEcho: true, MinLength: 20, AllowedPattern: "[A-Za-z0-9_-]+" }
+  LlmProvider:
+    Type: String
+    Default: bedrock
+    AllowedValues: [bedrock, gemini, scripted]
+    Description: scripted runs the whole system with a stand-in model, for accounts still waiting for a Bedrock quota
+  GeminiApiKey: { Type: String, NoEcho: true, Default: none, Description: Only needed when LlmProvider is gemini }
+  ModelId: { Type: String, Default: us.amazon.nova-2-lite-v1:0 }
+  BedrockRegion: { Type: String, Default: us-east-1, Description: The region where this account has a model quota }
+
+  PromptCache: { Type: String, Default: "1", AllowedValues: ["0", "1"] }
+  WorkerConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    Description: Cases investigated at once. This is the throughput dial. Raise it only as far as the Bedrock quota allows.
+
+Globals:
+  Function:
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        LLM_PROVIDER: !Ref LlmProvider
+        MODEL_ID: !Ref ModelId
+        BEDROCK_REGION: !Ref BedrockRegion
+        CASES_TABLE: !Ref CasesTable
+        QUEUE_URL: !Ref CaseQueue
+
+Resources:
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings: { ThrottlingRateLimit: 5, ThrottlingBurstLimit: 10 }
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageConfig: { Command: [fraud_agents.lambdas.api_handler] }
+      MemorySize: 512
+      Timeout: 28
+      LoggingConfig: { LogGroup: !Ref ApiLogs }
+      Environment:
+        Variables:
+          ANALYST_KEY: !Ref AnalystKey
+          APPROVER_KEY: !Ref ApproverKey
+      Policies:  # no Bedrock access: the public side cannot spend model money directly
+        - DynamoDBCrudPolicy: { TableName: !Ref CasesTable }
+        - SQSSendMessagePolicy: { QueueName: !GetAtt CaseQueue.QueueName }
+      Events:
+        Any: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi } }
+    Metadata: &image { Dockerfile: Dockerfile, DockerContext: ., DockerTag: latest }
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageConfig: { Command: [fraud_agents.lambdas.worker_handler] }
+      MemorySize: 1024
+      Timeout: 300
+      LoggingConfig: { LogGroup: !Ref WorkerLogs }
+      Environment:
+        Variables:
+          CHECKPOINTS_TABLE: !Ref CheckpointsTable
+          MEMORY_TABLE: !Ref MemoryTable
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          PROMPT_CACHE: !Ref PromptCache
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CasesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CheckpointsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref MemoryTable }
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:  # the profile routes to the same model in several regions, so both ARNs are needed
+                - !Sub arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/*nova-2-lite*
+                - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-2-lite-v1:0
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt CaseQueue.Arn
+            BatchSize: 1
+            ScalingConfig: { MaximumConcurrency: !Ref WorkerConcurrency }  # protects the Bedrock quota and the bill
+    Metadata: *image
+
+  CaseQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 360  # longer than the worker timeout (300) and the case lease (330)
+      SqsManagedSseEnabled: true
+      RedrivePolicy: { deadLetterTargetArn: !GetAtt DeadLetters.Arn, maxReceiveCount: 3 }
+
+  DeadLetters:
+    Type: AWS::SQS::Queue
+    Properties: { MessageRetentionPeriod: 1209600, SqsManagedSseEnabled: true }
+
+  CasesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: case_id, AttributeType: S }]
+      KeySchema: [{ AttributeName: case_id, KeyType: HASH }]
+
+  CheckpointsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: PK, AttributeType: S }, { AttributeName: SK, AttributeType: S }]
+      KeySchema: [{ AttributeName: PK, KeyType: HASH }, { AttributeName: SK, KeyType: RANGE }]
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+
+  MemoryTable:  # past human decisions, looked up by customer, device or payee
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: entity, AttributeType: S }, { AttributeName: case_id, AttributeType: S }]
+      KeySchema: [{ AttributeName: entity, KeyType: HASH }, { AttributeName: case_id, KeyType: RANGE }]
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+
+  ApiLogs: { Type: AWS::Logs::LogGroup, Properties: { RetentionInDays: 14 } }
+  WorkerLogs: { Type: AWS::Logs::LogGroup, Properties: { RetentionInDays: 14 } }
+
+  TokensMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogs
+      FilterPattern: '{ $.event = "llm_call" }'
+      MetricTransformations:
+        - { MetricNamespace: FraudAgents, MetricName: OutputTokens, MetricValue: $.tokens_out }
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A case failed three times and needs a look.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt DeadLetters.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl: { Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}" }
